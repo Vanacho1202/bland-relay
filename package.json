@@ -1,0 +1,12 @@
+{
+  "name": "bland-relay",
+  "version": "1.0.0",
+  "description": "Webhook relay: receives Bland AI post-call webhooks and lets a local Claude Code hook poll for the answer.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2"
+  }
+}
