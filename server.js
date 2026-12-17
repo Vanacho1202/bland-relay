@@ -11,12 +11,19 @@
 // these two endpoints from randoms on the internet.
 
 const express = require('express');
+const crypto = require('crypto');
 const app = express();
 app.use(express.json({ limit: '2mb' }));
 
 const TOKEN = process.env.BLAND_WEBHOOK_TOKEN || '';
 const PORT = process.env.PORT || 3000;
 const TTL_MS = 30 * 60 * 1000; // entries expire after 30 min
+
+// Used by POST /start-call so a client (Claude in chat, the local hook, etc.)
+// can trigger a Bland call without ever holding the Bland API key itself.
+const BLAND_API_KEY = process.env.BLAND_API_KEY || '';
+const DEFAULT_PHONE = process.env.BLAND_TARGET_PHONE || '+4917687962945';
+const SELF_URL = process.env.SELF_URL || 'https://bland-relay.onrender.com';
 
 const store = new Map(); // request_id -> { status, transcript, summary, call_id, completed_at }
 
@@ -65,6 +72,45 @@ app.post('/bland-webhook', (req, res) => {
   });
 
   res.json({ ok: true });
+});
+
+// Starts a Bland call on the caller's behalf. The Bland API key never leaves
+// this server — the caller only needs the shared relay TOKEN, same as the
+// other two endpoints. Response includes request_id for polling /answer/:id.
+app.post('/start-call', async (req, res) => {
+  if (!checkToken(req, res)) return;
+  if (!BLAND_API_KEY) return res.status(500).json({ error: 'BLAND_API_KEY not configured on server' });
+
+  const { task, phone_number, max_duration, voice } = req.body || {};
+  if (!task) return res.status(400).json({ error: 'missing task' });
+
+  const requestId = crypto.randomUUID();
+  const webhook = `${SELF_URL}/bland-webhook?request_id=${requestId}&token=${encodeURIComponent(TOKEN)}`;
+
+  try {
+    const blandRes = await fetch('https://api.bland.ai/v1/calls', {
+      method: 'POST',
+      headers: {
+        Authorization: BLAND_API_KEY,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        phone_number: phone_number || DEFAULT_PHONE,
+        task,
+        language: 'de',
+        voice: voice || 'june',
+        max_duration: max_duration || 5,
+        webhook,
+      }),
+    });
+    const blandBody = await blandRes.json();
+    if (!blandRes.ok) {
+      return res.status(blandRes.status).json({ error: 'bland_api_error', detail: blandBody });
+    }
+    res.json({ request_id: requestId, ...blandBody });
+  } catch (err) {
+    res.status(500).json({ error: 'call_failed', detail: String(err) });
+  }
 });
 
 app.get('/answer/:requestId', (req, res) => {
