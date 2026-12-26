@@ -27,6 +27,14 @@ const SELF_URL = process.env.SELF_URL || 'https://bland-relay.onrender.com';
 
 const store = new Map(); // request_id -> { status, transcript, summary, call_id, completed_at }
 
+// Live in-call Q&A (used by a Bland custom tool while a call is running).
+// Multiple comma-separated Groq keys so we rotate past per-key free-tier limits.
+const GROQ_KEYS = (process.env.GROQ_API_KEYS || '')
+  .split(',')
+  .map((k) => k.trim())
+  .filter(Boolean);
+let groqKeyIndex = 0;
+
 function checkToken(req, res) {
   if (!TOKEN) return true; // no token configured = open (not recommended)
   const given = req.query.token || req.get('x-relay-token');
@@ -113,6 +121,63 @@ app.post('/start-call', async (req, res) => {
   } catch (err) {
     res.status(500).json({ error: 'call_failed', detail: String(err) });
   }
+});
+
+// Called mid-call by a Bland custom tool whenever Gabriel asks something.
+// Tries each configured Groq key in turn so one key's free-tier rate limit
+// doesn't stall the conversation; answers are kept short for natural speech.
+app.post('/ask-ai', async (req, res) => {
+  if (!checkToken(req, res)) return;
+  const { question } = req.body || {};
+  if (!question) return res.status(400).json({ error: 'missing question' });
+  if (!GROQ_KEYS.length) return res.status(500).json({ error: 'GROQ_API_KEYS not configured on server' });
+
+  const systemPrompt =
+    'Du bist Claude, Gabriels Programmier-Assistent, und wirst gerade während eines Telefonats ' +
+    'zugeschaltet. Antworte auf Deutsch, kurz (max. 2-3 Sätze), klar und natürlich zum Vorlesen am ' +
+    'Telefon geeignet - keine Code-Blöcke, keine Listen, keine Markdown-Formatierung.';
+
+  let lastErr = null;
+  for (let i = 0; i < GROQ_KEYS.length; i++) {
+    const key = GROQ_KEYS[(groqKeyIndex + i) % GROQ_KEYS.length];
+    try {
+      const groqRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${key}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: 'llama-3.3-70b-versatile',
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: question },
+          ],
+          max_tokens: 200,
+          temperature: 0.4,
+        }),
+      });
+      if (groqRes.status === 429) {
+        lastErr = { status: 429, detail: await groqRes.text() };
+        continue; // try next key
+      }
+      const body = await groqRes.json();
+      if (!groqRes.ok) {
+        lastErr = { status: groqRes.status, detail: body };
+        continue;
+      }
+      const answer = body.choices?.[0]?.message?.content?.trim();
+      if (!answer) {
+        lastErr = { status: 502, detail: 'empty answer from groq' };
+        continue;
+      }
+      groqKeyIndex = (groqKeyIndex + i + 1) % GROQ_KEYS.length; // start next call on a fresh key
+      return res.json({ answer });
+    } catch (err) {
+      lastErr = { status: 500, detail: String(err) };
+    }
+  }
+  res.status(502).json({ error: 'all_groq_keys_failed', detail: lastErr });
 });
 
 app.get('/answer/:requestId', (req, res) => {
