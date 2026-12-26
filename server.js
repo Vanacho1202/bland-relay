@@ -193,7 +193,7 @@ async function runTool(name, args) {
 }
 
 // Low-level Groq call that rotates through all configured keys on 429/failure.
-async function callGroq(messages, { tools } = {}) {
+async function callGroq(messages, { tools, toolChoice } = {}) {
   let lastErr = null;
   for (let i = 0; i < GROQ_KEYS.length; i++) {
     const key = GROQ_KEYS[(groqKeyIndex + i) % GROQ_KEYS.length];
@@ -204,7 +204,7 @@ async function callGroq(messages, { tools } = {}) {
         body: JSON.stringify({
           model: 'openai/gpt-oss-20b', // small+fast Groq model, good for live phone latency
           messages,
-          ...(tools ? { tools, tool_choice: 'auto' } : {}),
+          ...(tools ? { tools, tool_choice: toolChoice || 'auto' } : {}),
           max_tokens: 250,
           temperature: 0.4,
         }),
@@ -259,7 +259,7 @@ app.post('/ask-ai', async (req, res) => {
         const result = await runTool(call.function.name, args);
         messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result) });
       }
-      reply = await callGroq(messages); // final answer, no tools needed this round
+      reply = await callGroq(messages, { tools: TOOL_DEFS, toolChoice: 'none' }); // force final text answer
       msg = reply.choices?.[0]?.message;
     }
 
