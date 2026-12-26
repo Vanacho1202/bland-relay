@@ -15,6 +15,8 @@ const cfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8').replace(/^\uFEFF/, ''));
 const BASE = String(cfg.relayUrl).replace(/\/$/, '');
 const MAX_WAIT_MS = Number(process.env.TELEGRAM_HOOK_MAX_MS) || 58 * 60 * 1000;
 const deadline = Date.now() + MAX_WAIT_MS;
+const CARD_CAN_BE_FILLED =
+  process.env.CLAUDE_CODE_REMOTE !== 'true' && ['cli', 'claude-desktop', 'claude-vscode'].includes(process.env.CLAUDE_CODE_ENTRYPOINT);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // curl statt fetch: beachtet überall Proxy und Zertifikate. Der Inhalt geht über stdin,
@@ -145,7 +147,13 @@ async function onPermission(input) {
       const v = answers[i] && answers[i].value;
       map[q.question] = Array.isArray(v) ? v.join(', ') : v;
     });
-    return decide({ behavior: 'allow', updatedInput: { ...ti, answers: map } });
+    if (CARD_CAN_BE_FILLED) return decide({ behavior: 'allow', updatedInput: { ...ti, answers: map } });
+    // Normale Chats lassen die Karte nicht durch einen Hook ausfüllen: Antwort als Text weitergeben.
+    const list = Object.entries(map).map(([q, a]) => `- ${q} → ${a}`).join('\n');
+    return decide({
+      behavior: 'deny',
+      message: `Kein Fehler: Der Nutzer hat diese Fragen bereits in Telegram beantwortet, deshalb wurde die Karte geschlossen.\n${list}\nArbeite mit diesen Antworten weiter und stelle die Fragen nicht noch einmal.`,
+    });
   }
 
   const answers = await ask({
@@ -156,7 +164,8 @@ async function onPermission(input) {
   });
   if (!answers) return;
   const a = answers[0];
-  if (isYes(a)) return decide({ behavior: 'allow', updatedInput: ti });
+  // Nur ExitPlanMode braucht die Eingabe zurück, sonst bleibt der Aufruf unberührt.
+  if (isYes(a)) return decide(tool === 'ExitPlanMode' ? { behavior: 'allow', updatedInput: ti } : { behavior: 'allow' });
   const no = a.value.toLowerCase().replace(/[.! ]+$/, '') === 'nein';
   decide({
     behavior: 'deny',
