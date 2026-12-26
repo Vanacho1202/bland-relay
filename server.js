@@ -389,6 +389,12 @@ app.post('/telegram-ask', async (req, res) => {
   if (!TG_TOKEN || !TG_CHAT_ID) return res.status(500).json({ error: 'telegram not configured' });
   if (pendingAnswer) return res.status(409).json({ error: 'another_ask_already_pending' });
 
+  // Sofort "reservieren", BEVOR tgSend (await) laeuft - sonst Race Condition:
+  // zwei fast gleichzeitige Anfragen koennten sonst beide den obigen Check passieren,
+  // da pendingAnswer erst nach dem await gesetzt wurde. Der zweite wuerde dann die
+  // Antwort-Zuordnung des ersten ueberschreiben.
+  pendingAnswer = { locked: true };
+
   const timeoutMs = Math.min(Number(timeout_seconds) || 300, 600) * 1000; // max 10 Min
   try {
     const sentMsg = await tgSend(question, buttons);
