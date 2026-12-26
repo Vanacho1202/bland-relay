@@ -249,48 +249,59 @@ async function callGroq(messages, { tools, toolChoice } = {}) {
   throw lastErr || { status: 500, detail: 'no groq keys configured' };
 }
 
-// Called mid-call by a Bland custom tool whenever Gabriel asks something.
-// Lets the model call free tools (weather, web search) when it needs live info.
-app.post('/ask-ai', async (req, res) => {
-  if (!checkToken(req, res)) return;
-  const { question } = req.body || {};
-  if (!question) return res.status(400).json({ error: 'missing question' });
-  if (!GROQ_KEYS.length) return res.status(500).json({ error: 'GROQ_API_KEYS not configured on server' });
-
-  const systemPrompt =
-    'Du bist Claude, Gabriels Programmier-Assistent, und wirst gerade während eines Telefonats ' +
-    'zugeschaltet. Antworte auf Deutsch, kurz (max. 2-3 Sätze), klar und natürlich zum Vorlesen am ' +
-    'Telefon geeignet - keine Code-Blöcke, keine Listen, keine Markdown-Formatierung. Nutze get_weather ' +
-    'oder web_search, wenn du aktuelle/live Infos brauchst, die du nicht sicher weisst. ' +
-    'WICHTIG: Wenn ein Tool-Ergebnis vorliegt, gib NUR die darin enthaltenen Werte wieder - ' +
-    'erfinde NIEMALS zusätzliche Zahlen, Details oder Einschätzungen, die nicht im Tool-Ergebnis stehen.';
+// Kern-Funktion: Frage an Groq, mit Tool-Calling (Wetter, Web-Suche). Von /ask-ai (Telefon)
+// und dem Telegram-Webhook (Chat) gemeinsam genutzt.
+async function askBrain(question, { forVoice } = {}) {
+  const systemPrompt = forVoice
+    ? 'Du bist Claude, Gabriels Programmier-Assistent, und wirst gerade während eines Telefonats ' +
+      'zugeschaltet. Antworte auf Deutsch, kurz (max. 2-3 Sätze), klar und natürlich zum Vorlesen am ' +
+      'Telefon geeignet - keine Code-Blöcke, keine Listen, keine Markdown-Formatierung. Nutze get_weather ' +
+      'oder web_search, wenn du aktuelle/live Infos brauchst, die du nicht sicher weisst. ' +
+      'WICHTIG: Wenn ein Tool-Ergebnis vorliegt, gib NUR die darin enthaltenen Werte wieder - ' +
+      'erfinde NIEMALS zusätzliche Zahlen, Details oder Einschätzungen, die nicht im Tool-Ergebnis stehen.'
+    : 'Du bist Claude, Gabriels Assistent, und antwortest ihm gerade per Telegram-Chat. ' +
+      'Antworte auf Deutsch, kurz und klar. Nutze get_weather oder web_search, wenn du aktuelle/live ' +
+      'Infos brauchst, die du nicht sicher weisst. WICHTIG: Wenn ein Tool-Ergebnis vorliegt, gib NUR die ' +
+      'darin enthaltenen Werte wieder - erfinde NIEMALS zusätzliche Zahlen, Details oder Einschätzungen, ' +
+      'die nicht im Tool-Ergebnis stehen.';
 
   const messages = [
     { role: 'system', content: systemPrompt },
     { role: 'user', content: question },
   ];
 
-  try {
-    let reply = await callGroq(messages, { tools: TOOL_DEFS });
-    let msg = reply.choices?.[0]?.message;
+  let reply = await callGroq(messages, { tools: TOOL_DEFS });
+  let msg = reply.choices?.[0]?.message;
 
-    if (msg?.tool_calls?.length) {
-      messages.push(msg);
-      for (const call of msg.tool_calls) {
-        const args = JSON.parse(call.function.arguments || '{}');
-        const result = await runTool(call.function.name, args);
-        console.log('tool result', call.function.name, args, JSON.stringify(result));
-        messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result) });
-      }
-      reply = await callGroq(messages, { tools: TOOL_DEFS, toolChoice: 'none' }); // force final text answer
-      msg = reply.choices?.[0]?.message;
+  if (msg?.tool_calls?.length) {
+    messages.push(msg);
+    for (const call of msg.tool_calls) {
+      const args = JSON.parse(call.function.arguments || '{}');
+      const result = await runTool(call.function.name, args);
+      console.log('tool result', call.function.name, args, JSON.stringify(result));
+      messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result) });
     }
+    reply = await callGroq(messages, { tools: TOOL_DEFS, toolChoice: 'none' }); // force final text answer
+    msg = reply.choices?.[0]?.message;
+  }
 
-    const answer = msg?.content?.trim();
-    if (!answer) return res.status(502).json({ error: 'empty_answer' });
+  const answer = msg?.content?.trim();
+  if (!answer) throw new Error('empty_answer');
+  return answer;
+}
+
+// Called mid-call by a Bland custom tool whenever Gabriel asks something.
+app.post('/ask-ai', async (req, res) => {
+  if (!checkToken(req, res)) return;
+  const { question } = req.body || {};
+  if (!question) return res.status(400).json({ error: 'missing question' });
+  if (!GROQ_KEYS.length) return res.status(500).json({ error: 'GROQ_API_KEYS not configured on server' });
+
+  try {
+    const answer = await askBrain(question, { forVoice: true });
     res.json({ answer });
   } catch (err) {
-    res.status(502).json({ error: 'ask_ai_failed', detail: err });
+    res.status(502).json({ error: 'ask_ai_failed', detail: String(err) });
   }
 });
 
@@ -338,43 +349,71 @@ app.post('/telegram-notify', async (req, res) => {
   }
 });
 
+// Waehrend eine Freigabefrage wartet, geht die naechste eingehende Nachricht an SIE statt an Groq.
+// Nur eine Freigabefrage gleichzeitig (reicht fuer diesen Anwendungsfall).
+let pendingAnswer = null; // { resolve, sentAt }
+
 // Frage stellen und auf Gabriels Antwort warten (ersetzt den Bland-Anruf bei Freigabefragen).
-// Pollt Telegram getUpdates nach Nachrichten, die NACH dem Senden der Frage ankommen.
+// Loest ueber den Telegram-Webhook auf, sobald seine naechste Nachricht ankommt.
 app.post('/telegram-ask', async (req, res) => {
   if (!checkToken(req, res)) return;
   const { question, timeout_seconds } = req.body || {};
   if (!question) return res.status(400).json({ error: 'missing question' });
   if (!TG_TOKEN || !TG_CHAT_ID) return res.status(500).json({ error: 'telegram not configured' });
+  if (pendingAnswer) return res.status(409).json({ error: 'another_ask_already_pending' });
 
   const timeoutMs = Math.min(Number(timeout_seconds) || 300, 600) * 1000; // max 10 Min
   try {
     await tgSend(question);
     const sentAt = Math.floor(Date.now() / 1000);
-    const deadline = Date.now() + timeoutMs;
-    let lastUpdateId = 0;
 
-    while (Date.now() < deadline) {
-      const upd = await fetch(
-        `${TG_API}/getUpdates?offset=${lastUpdateId + 1}&timeout=20`
-      ).then((r) => r.json());
-      if (upd.ok) {
-        for (const u of upd.result || []) {
-          lastUpdateId = Math.max(lastUpdateId, u.update_id);
-          const msg = u.message;
-          if (
-            msg &&
-            String(msg.chat?.id) === String(TG_CHAT_ID) &&
-            msg.date >= sentAt &&
-            msg.text
-          ) {
-            return res.json({ answer: msg.text });
-          }
+    const answer = await new Promise((resolve) => {
+      pendingAnswer = { resolve, sentAt };
+      setTimeout(() => {
+        if (pendingAnswer?.resolve === resolve) {
+          pendingAnswer = null;
+          resolve(null);
         }
-      }
-    }
-    res.status(504).json({ error: 'timeout_no_answer' });
+      }, timeoutMs);
+    });
+
+    if (answer === null) return res.status(504).json({ error: 'timeout_no_answer' });
+    res.json({ answer });
   } catch (err) {
+    pendingAnswer = null;
     res.status(502).json({ error: String(err) });
+  }
+});
+
+// Telegram schickt hierher jede eingehende Nachricht (per setWebhook registriert).
+app.post('/telegram-webhook', async (req, res) => {
+  if (!checkToken(req, res)) return;
+  res.json({ ok: true }); // Telegram sofort bestaetigen, Rest laeuft im Hintergrund
+
+  try {
+    const msg = req.body?.message;
+    if (!msg || String(msg.chat?.id) !== String(TG_CHAT_ID) || !msg.text) return;
+
+    // Wartet gerade eine Freigabefrage auf Antwort? Dann gehoert diese Nachricht ihr.
+    if (pendingAnswer && msg.date >= pendingAnswer.sentAt) {
+      const { resolve } = pendingAnswer;
+      pendingAnswer = null;
+      resolve(msg.text);
+      return;
+    }
+
+    // Sonst: freie Frage -> Groq fragen und Antwort zurueckschicken.
+    if (!GROQ_KEYS.length) {
+      await tgSend('Groq ist nicht konfiguriert (GROQ_API_KEYS fehlt).');
+      return;
+    }
+    const answer = await askBrain(msg.text, { forVoice: false });
+    await tgSend(answer);
+  } catch (err) {
+    console.error('telegram-webhook error', err);
+    try {
+      await tgSend('Fehler beim Beantworten: ' + String(err));
+    } catch {}
   }
 });
 
