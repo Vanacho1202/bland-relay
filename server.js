@@ -99,6 +99,8 @@ app.post('/start-call', async (req, res) => {
         task,
         language: 'de',
         voice: voice || 'june',
+        model: 'turbo', // fastest latency (vs. "base")
+        interruptibility: 4, // always interrupt -> reacts instantly when he talks
         max_duration: max_duration || 5,
         webhook,
       }),
