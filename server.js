@@ -158,7 +158,10 @@ async function runTool(name, args) {
         `https://geocoding-api.open-meteo.com/v1/search?count=1&language=de&name=${encodeURIComponent(args.location)}`
       ).then((r) => r.json());
       const loc = geo.results?.[0];
-      if (!loc) return { error: `Ort "${args.location}" nicht gefunden` };
+      if (!loc) {
+        console.error('get_weather: no geocoding result', { args, geo });
+        return { error: `Ort "${args.location}" nicht gefunden` };
+      }
       const wx = await fetch(
         `https://api.open-meteo.com/v1/forecast?latitude=${loc.latitude}&longitude=${loc.longitude}&current=temperature_2m,wind_speed_10m,weather_code`
       ).then((r) => r.json());
@@ -187,6 +190,7 @@ async function runTool(name, args) {
       return { result: text || 'Keine klare Antwort gefunden.' };
     }
   } catch (err) {
+    console.error('runTool error', name, args, err);
     return { error: String(err) };
   }
   return { error: 'unknown tool' };
@@ -257,6 +261,7 @@ app.post('/ask-ai', async (req, res) => {
       for (const call of msg.tool_calls) {
         const args = JSON.parse(call.function.arguments || '{}');
         const result = await runTool(call.function.name, args);
+        console.log('tool result', call.function.name, args, JSON.stringify(result));
         messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result) });
       }
       reply = await callGroq(messages, { tools: TOOL_DEFS, toolChoice: 'none' }); // force final text answer
