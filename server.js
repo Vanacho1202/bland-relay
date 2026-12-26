@@ -162,9 +162,14 @@ async function runTool(name, args) {
         console.error('get_weather: no geocoding result', { args, geo });
         return { error: `Ort "${args.location}" nicht gefunden` };
       }
-      const wx = await fetch(
+      const wxRes = await fetch(
         `https://api.open-meteo.com/v1/forecast?latitude=${loc.latitude}&longitude=${loc.longitude}&current=temperature_2m,wind_speed_10m,weather_code`
-      ).then((r) => r.json());
+      );
+      const wx = await wxRes.json();
+      if (!wx.current) {
+        console.error('get_weather: forecast missing current', { status: wxRes.status, wx });
+        return { error: 'Wetterdaten derzeit nicht verfuegbar' };
+      }
       const WMO = {
         0: 'klar', 1: 'ueberwiegend klar', 2: 'teilweise bewoelkt', 3: 'bedeckt',
         45: 'Nebel', 48: 'gefrierender Nebel', 51: 'leichter Nieselregen', 53: 'Nieselregen',
