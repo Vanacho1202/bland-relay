@@ -154,13 +154,15 @@ const TOOL_DEFS = [
 async function runTool(name, args) {
   try {
     if (name === 'get_weather') {
+      // PLZ/Zahlen raus - Open-Meteo-Geocoding findet "Roßdorf 35287" oft nicht, "Roßdorf" schon.
+      const cleanLocation = args.location.replace(/\b\d{4,5}\b/g, '').trim();
       const geo = await fetch(
-        `https://geocoding-api.open-meteo.com/v1/search?count=1&language=de&name=${encodeURIComponent(args.location)}`
+        `https://geocoding-api.open-meteo.com/v1/search?count=1&language=de&name=${encodeURIComponent(cleanLocation)}`
       ).then((r) => r.json());
       const loc = geo.results?.[0];
       if (!loc) {
-        console.error('get_weather: no geocoding result', { args, geo });
-        return { error: `Ort "${args.location}" nicht gefunden` };
+        console.error('get_weather: no geocoding result', { args, cleanLocation, geo });
+        return { error: `Ort "${args.location}" nicht gefunden`, hinweis: 'Teile dem Nutzer in normalen Worten mit, dass der Ort nicht gefunden wurde - gib NIEMALS dieses JSON/die Fehlermeldung roh aus.' };
       }
       const wxRes = await fetch(
         `https://api.open-meteo.com/v1/forecast?latitude=${loc.latitude}&longitude=${loc.longitude}&current=temperature_2m,wind_speed_10m,weather_code`
@@ -258,12 +260,14 @@ async function askBrain(question, { forVoice } = {}) {
       'Telefon geeignet - keine Code-Blöcke, keine Listen, keine Markdown-Formatierung. Nutze get_weather ' +
       'oder web_search, wenn du aktuelle/live Infos brauchst, die du nicht sicher weisst. ' +
       'WICHTIG: Wenn ein Tool-Ergebnis vorliegt, gib NUR die darin enthaltenen Werte wieder - ' +
-      'erfinde NIEMALS zusätzliche Zahlen, Details oder Einschätzungen, die nicht im Tool-Ergebnis stehen.'
+      'erfinde NIEMALS zusätzliche Zahlen, Details oder Einschätzungen, die nicht im Tool-Ergebnis stehen. ' +
+      'Gib NIEMALS rohes JSON oder Fehlermeldungen wörtlich aus - formuliere alles, auch Fehler, in normalen Sätzen.'
     : 'Du bist Claude, Gabriels Assistent, und antwortest ihm gerade per Telegram-Chat. ' +
       'Antworte auf Deutsch, kurz und klar. Nutze get_weather oder web_search, wenn du aktuelle/live ' +
       'Infos brauchst, die du nicht sicher weisst. WICHTIG: Wenn ein Tool-Ergebnis vorliegt, gib NUR die ' +
       'darin enthaltenen Werte wieder - erfinde NIEMALS zusätzliche Zahlen, Details oder Einschätzungen, ' +
-      'die nicht im Tool-Ergebnis stehen.';
+      'die nicht im Tool-Ergebnis stehen. Gib NIEMALS rohes JSON oder Fehlermeldungen wörtlich aus - ' +
+      'formuliere alles, auch Fehler, in normalen Sätzen.';
 
   const messages = [
     { role: 'system', content: systemPrompt },
