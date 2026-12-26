@@ -148,7 +148,7 @@ app.post('/ask-ai', async (req, res) => {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          model: 'llama-3.3-70b-versatile',
+          model: 'openai/gpt-oss-20b', // small+fast Groq model, good for live phone latency
           messages: [
             { role: 'system', content: systemPrompt },
             { role: 'user', content: question },
