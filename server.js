@@ -309,4 +309,73 @@ setInterval(() => {
   }
 }, 5 * 60 * 1000).unref();
 
+// --- Telegram: kostenlose Alternative zu Bland-Anrufen fuer Updates & Freigabefragen ---
+const TG_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
+const TG_CHAT_ID = process.env.TELEGRAM_CHAT_ID || '';
+const TG_API = `https://api.telegram.org/bot${TG_TOKEN}`;
+
+async function tgSend(text) {
+  const r = await fetch(`${TG_API}/sendMessage`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ chat_id: TG_CHAT_ID, text }),
+  }).then((res) => res.json());
+  if (!r.ok) throw new Error(`telegram sendMessage failed: ${JSON.stringify(r)}`);
+  return r.result;
+}
+
+// Reine Benachrichtigung (fire-and-forget), z.B. "Aufgabe fertig".
+app.post('/telegram-notify', async (req, res) => {
+  if (!checkToken(req, res)) return;
+  const { text } = req.body || {};
+  if (!text) return res.status(400).json({ error: 'missing text' });
+  if (!TG_TOKEN || !TG_CHAT_ID) return res.status(500).json({ error: 'telegram not configured' });
+  try {
+    await tgSend(text);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(502).json({ error: String(err) });
+  }
+});
+
+// Frage stellen und auf Gabriels Antwort warten (ersetzt den Bland-Anruf bei Freigabefragen).
+// Pollt Telegram getUpdates nach Nachrichten, die NACH dem Senden der Frage ankommen.
+app.post('/telegram-ask', async (req, res) => {
+  if (!checkToken(req, res)) return;
+  const { question, timeout_seconds } = req.body || {};
+  if (!question) return res.status(400).json({ error: 'missing question' });
+  if (!TG_TOKEN || !TG_CHAT_ID) return res.status(500).json({ error: 'telegram not configured' });
+
+  const timeoutMs = Math.min(Number(timeout_seconds) || 300, 600) * 1000; // max 10 Min
+  try {
+    await tgSend(question);
+    const sentAt = Math.floor(Date.now() / 1000);
+    const deadline = Date.now() + timeoutMs;
+    let lastUpdateId = 0;
+
+    while (Date.now() < deadline) {
+      const upd = await fetch(
+        `${TG_API}/getUpdates?offset=${lastUpdateId + 1}&timeout=20`
+      ).then((r) => r.json());
+      if (upd.ok) {
+        for (const u of upd.result || []) {
+          lastUpdateId = Math.max(lastUpdateId, u.update_id);
+          const msg = u.message;
+          if (
+            msg &&
+            String(msg.chat?.id) === String(TG_CHAT_ID) &&
+            msg.date >= sentAt &&
+            msg.text
+          ) {
+            return res.json({ answer: msg.text });
+          }
+        }
+      }
+    }
+    res.status(504).json({ error: 'timeout_no_answer' });
+  } catch (err) {
+    res.status(502).json({ error: String(err) });
+  }
+});
+
 app.listen(PORT, () => console.log(`bland-relay listening on ${PORT}`));
