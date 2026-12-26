@@ -162,7 +162,21 @@ async function runTool(name, args) {
       const wx = await fetch(
         `https://api.open-meteo.com/v1/forecast?latitude=${loc.latitude}&longitude=${loc.longitude}&current=temperature_2m,wind_speed_10m,weather_code`
       ).then((r) => r.json());
-      return { location: loc.name, ...wx.current };
+      const WMO = {
+        0: 'klar', 1: 'ueberwiegend klar', 2: 'teilweise bewoelkt', 3: 'bedeckt',
+        45: 'Nebel', 48: 'gefrierender Nebel', 51: 'leichter Nieselregen', 53: 'Nieselregen',
+        55: 'starker Nieselregen', 61: 'leichter Regen', 63: 'Regen', 65: 'starker Regen',
+        71: 'leichter Schneefall', 73: 'Schneefall', 75: 'starker Schneefall', 80: 'Regenschauer',
+        81: 'kraeftiger Regenschauer', 82: 'heftiger Regenschauer', 95: 'Gewitter',
+        96: 'Gewitter mit Hagel', 99: 'schweres Gewitter mit Hagel',
+      };
+      return {
+        location: loc.name,
+        temperatur_celsius: wx.current.temperature_2m,
+        windgeschwindigkeit_kmh: wx.current.wind_speed_10m,
+        bedingung: WMO[wx.current.weather_code] || `Wettercode ${wx.current.weather_code}`,
+        hinweis: 'Nutze NUR diese exakten Werte. Keine Luftfeuchtigkeit, Regenwahrscheinlichkeit o.ae. erfinden - die liegen nicht vor.',
+      };
     }
     if (name === 'web_search') {
       const r = await fetch(
@@ -225,7 +239,9 @@ app.post('/ask-ai', async (req, res) => {
     'Du bist Claude, Gabriels Programmier-Assistent, und wirst gerade während eines Telefonats ' +
     'zugeschaltet. Antworte auf Deutsch, kurz (max. 2-3 Sätze), klar und natürlich zum Vorlesen am ' +
     'Telefon geeignet - keine Code-Blöcke, keine Listen, keine Markdown-Formatierung. Nutze get_weather ' +
-    'oder web_search, wenn du aktuelle/live Infos brauchst, die du nicht sicher weisst.';
+    'oder web_search, wenn du aktuelle/live Infos brauchst, die du nicht sicher weisst. ' +
+    'WICHTIG: Wenn ein Tool-Ergebnis vorliegt, gib NUR die darin enthaltenen Werte wieder - ' +
+    'erfinde NIEMALS zusaetzliche Zahlen, Details oder Einschaetzungen, die nicht im Tool-Ergebnis stehen.';
 
   const messages = [
     { role: 'system', content: systemPrompt },
