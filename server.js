@@ -129,7 +129,7 @@ const TOOL_DEFS = [
     type: 'function',
     function: {
       name: 'get_weather',
-      description: 'Aktuelles Wetter fuer einen Ort abrufen (Temperatur, Windgeschwindigkeit, Bedingungen).',
+      description: 'Aktuelles Wetter für einen Ort abrufen (Temperatur, Windgeschwindigkeit, Bedingungen).',
       parameters: {
         type: 'object',
         properties: { location: { type: 'string', description: 'Ortsname, z.B. "Marburg"' } },
@@ -141,7 +141,7 @@ const TOOL_DEFS = [
     type: 'function',
     function: {
       name: 'web_search',
-      description: 'Kurze Web-Suche fuer aktuelle/allgemeine Infos, die das Modell nicht sicher weiss.',
+      description: 'Kurze Web-Suche für aktuelle/allgemeine Infos, die das Modell nicht sicher weiß.',
       parameters: {
         type: 'object',
         properties: { query: { type: 'string', description: 'Suchanfrage' } },
@@ -168,11 +168,11 @@ async function runTool(name, args) {
       const wx = await wxRes.json();
       if (wx.current) {
         const WMO = {
-          0: 'klar', 1: 'ueberwiegend klar', 2: 'teilweise bewoelkt', 3: 'bedeckt',
+          0: 'klar', 1: 'überwiegend klar', 2: 'teilweise bewölkt', 3: 'bedeckt',
           45: 'Nebel', 48: 'gefrierender Nebel', 51: 'leichter Nieselregen', 53: 'Nieselregen',
           55: 'starker Nieselregen', 61: 'leichter Regen', 63: 'Regen', 65: 'starker Regen',
           71: 'leichter Schneefall', 73: 'Schneefall', 75: 'starker Schneefall', 80: 'Regenschauer',
-          81: 'kraeftiger Regenschauer', 82: 'heftiger Regenschauer', 95: 'Gewitter',
+          81: 'kräftiger Regenschauer', 82: 'heftiger Regenschauer', 95: 'Gewitter',
           96: 'Gewitter mit Hagel', 99: 'schweres Gewitter mit Hagel',
         };
         return {
@@ -180,7 +180,7 @@ async function runTool(name, args) {
           temperatur_celsius: wx.current.temperature_2m,
           windgeschwindigkeit_kmh: wx.current.wind_speed_10m,
           bedingung: WMO[wx.current.weather_code] || `Wettercode ${wx.current.weather_code}`,
-          hinweis: 'Nutze NUR diese exakten Werte. Keine Luftfeuchtigkeit, Regenwahrscheinlichkeit o.ae. erfinden - die liegen nicht vor.',
+          hinweis: 'Nutze NUR diese exakten Werte. Keine Luftfeuchtigkeit, Regenwahrscheinlichkeit o.ä. erfinden - die liegen nicht vor.',
         };
       }
       // Fallback: Open-Meteo hat (geteiltes IP-Limit auf Render) abgelehnt -> wttr.in (kostenlos, keylos).
@@ -190,13 +190,13 @@ async function runTool(name, args) {
         { headers: { 'User-Agent': 'curl' } }
       ).then((r) => r.json());
       const cur = wttr.current_condition?.[0];
-      if (!cur) return { error: 'Wetterdaten derzeit nicht verfuegbar' };
+      if (!cur) return { error: 'Wetterdaten derzeit nicht verfügbar' };
       return {
         location: args.location,
         temperatur_celsius: Number(cur.temp_C),
         windgeschwindigkeit_kmh: Number(cur.windspeedKmph),
         bedingung: cur.lang_de?.[0]?.value || cur.weatherDesc?.[0]?.value,
-        hinweis: 'Nutze NUR diese exakten Werte. Keine Luftfeuchtigkeit, Regenwahrscheinlichkeit o.ae. erfinden - die liegen nicht vor.',
+        hinweis: 'Nutze NUR diese exakten Werte. Keine Luftfeuchtigkeit, Regenwahrscheinlichkeit o.ä. erfinden - die liegen nicht vor.',
       };
     }
     if (name === 'web_search') {
@@ -263,7 +263,7 @@ app.post('/ask-ai', async (req, res) => {
     'Telefon geeignet - keine Code-Blöcke, keine Listen, keine Markdown-Formatierung. Nutze get_weather ' +
     'oder web_search, wenn du aktuelle/live Infos brauchst, die du nicht sicher weisst. ' +
     'WICHTIG: Wenn ein Tool-Ergebnis vorliegt, gib NUR die darin enthaltenen Werte wieder - ' +
-    'erfinde NIEMALS zusaetzliche Zahlen, Details oder Einschaetzungen, die nicht im Tool-Ergebnis stehen.';
+    'erfinde NIEMALS zusätzliche Zahlen, Details oder Einschätzungen, die nicht im Tool-Ergebnis stehen.';
 
   const messages = [
     { role: 'system', content: systemPrompt },
