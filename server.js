@@ -166,23 +166,36 @@ async function runTool(name, args) {
         `https://api.open-meteo.com/v1/forecast?latitude=${loc.latitude}&longitude=${loc.longitude}&current=temperature_2m,wind_speed_10m,weather_code`
       );
       const wx = await wxRes.json();
-      if (!wx.current) {
-        console.error('get_weather: forecast missing current', { status: wxRes.status, wx });
-        return { error: 'Wetterdaten derzeit nicht verfuegbar' };
+      if (wx.current) {
+        const WMO = {
+          0: 'klar', 1: 'ueberwiegend klar', 2: 'teilweise bewoelkt', 3: 'bedeckt',
+          45: 'Nebel', 48: 'gefrierender Nebel', 51: 'leichter Nieselregen', 53: 'Nieselregen',
+          55: 'starker Nieselregen', 61: 'leichter Regen', 63: 'Regen', 65: 'starker Regen',
+          71: 'leichter Schneefall', 73: 'Schneefall', 75: 'starker Schneefall', 80: 'Regenschauer',
+          81: 'kraeftiger Regenschauer', 82: 'heftiger Regenschauer', 95: 'Gewitter',
+          96: 'Gewitter mit Hagel', 99: 'schweres Gewitter mit Hagel',
+        };
+        return {
+          location: loc.name,
+          temperatur_celsius: wx.current.temperature_2m,
+          windgeschwindigkeit_kmh: wx.current.wind_speed_10m,
+          bedingung: WMO[wx.current.weather_code] || `Wettercode ${wx.current.weather_code}`,
+          hinweis: 'Nutze NUR diese exakten Werte. Keine Luftfeuchtigkeit, Regenwahrscheinlichkeit o.ae. erfinden - die liegen nicht vor.',
+        };
       }
-      const WMO = {
-        0: 'klar', 1: 'ueberwiegend klar', 2: 'teilweise bewoelkt', 3: 'bedeckt',
-        45: 'Nebel', 48: 'gefrierender Nebel', 51: 'leichter Nieselregen', 53: 'Nieselregen',
-        55: 'starker Nieselregen', 61: 'leichter Regen', 63: 'Regen', 65: 'starker Regen',
-        71: 'leichter Schneefall', 73: 'Schneefall', 75: 'starker Schneefall', 80: 'Regenschauer',
-        81: 'kraeftiger Regenschauer', 82: 'heftiger Regenschauer', 95: 'Gewitter',
-        96: 'Gewitter mit Hagel', 99: 'schweres Gewitter mit Hagel',
-      };
+      // Fallback: Open-Meteo hat (geteiltes IP-Limit auf Render) abgelehnt -> wttr.in (kostenlos, keylos).
+      console.error('get_weather: open-meteo failed, falling back to wttr.in', { status: wxRes.status, wx });
+      const wttr = await fetch(
+        `https://wttr.in/${encodeURIComponent(args.location)}?format=j1`,
+        { headers: { 'User-Agent': 'curl' } }
+      ).then((r) => r.json());
+      const cur = wttr.current_condition?.[0];
+      if (!cur) return { error: 'Wetterdaten derzeit nicht verfuegbar' };
       return {
-        location: loc.name,
-        temperatur_celsius: wx.current.temperature_2m,
-        windgeschwindigkeit_kmh: wx.current.wind_speed_10m,
-        bedingung: WMO[wx.current.weather_code] || `Wettercode ${wx.current.weather_code}`,
+        location: args.location,
+        temperatur_celsius: Number(cur.temp_C),
+        windgeschwindigkeit_kmh: Number(cur.windspeedKmph),
+        bedingung: cur.lang_de?.[0]?.value || cur.weatherDesc?.[0]?.value,
         hinweis: 'Nutze NUR diese exakten Werte. Keine Luftfeuchtigkeit, Regenwahrscheinlichkeit o.ae. erfinden - die liegen nicht vor.',
       };
     }
