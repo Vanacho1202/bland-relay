@@ -62,7 +62,12 @@ function extractTranscript(body) {
   return null;
 }
 
-app.get('/health', (req, res) => res.json({ ok: true }));
+const healthPings = []; // letzte Aufrufe, um den Wachhalte-Dienst prüfen zu können
+app.get('/health', (req, res) => {
+  healthPings.push({ at: new Date().toISOString(), agent: String(req.get('user-agent') || '').slice(0, 80) });
+  if (healthPings.length > 30) healthPings.shift();
+  res.json({ ok: true });
+});
 
 app.post('/bland-webhook', (req, res) => {
   if (!checkToken(req, res)) return;
@@ -324,154 +329,24 @@ setInterval(() => {
   }
 }, 5 * 60 * 1000).unref();
 
-// --- Telegram: kostenlose Alternative zu Bland-Anrufen fuer Updates & Freigabefragen ---
-const TG_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
-const TG_CHAT_ID = process.env.TELEGRAM_CHAT_ID || '';
-const TG_API = `https://api.telegram.org/bot${TG_TOKEN}`;
-
-async function tgSend(text, buttons) {
-  const body = { chat_id: TG_CHAT_ID, text };
-  if (Array.isArray(buttons) && buttons.length) {
-    // Jeder Button in eigener Zeile als callback_data (max 64 Byte, darum gekuerzt).
-    body.reply_markup = {
-      inline_keyboard: buttons.map((b) => [{ text: b, callback_data: String(b).slice(0, 60) }]),
-    };
-  }
-  // Gelegentliche transiente Netzwerkfehler (TypeError: fetch failed) abfangen: bis zu 2x retryen.
-  let lastErr;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      const r = await fetch(`${TG_API}/sendMessage`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      }).then((res) => res.json());
-      if (!r.ok) throw new Error(`telegram sendMessage failed: ${JSON.stringify(r)}`);
-      return r.result;
-    } catch (e) {
-      lastErr = e;
-      if (attempt < 2) await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
-    }
-  }
-  throw lastErr;
-}
-
-async function tgAnswerCallback(callbackQueryId, text) {
-  await fetch(`${TG_API}/answerCallbackQuery`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ callback_query_id: callbackQueryId, text }),
-  }).catch(() => {});
-}
-
-async function tgEditMessageText(messageId, text) {
-  await fetch(`${TG_API}/editMessageText`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ chat_id: TG_CHAT_ID, message_id: messageId, text }),
-  }).catch(() => {});
-}
-
-// Reine Benachrichtigung (fire-and-forget), z.B. "Aufgabe fertig".
-app.post('/telegram-notify', async (req, res) => {
-  if (!checkToken(req, res)) return;
-  const { text } = req.body || {};
-  if (!text) return res.status(400).json({ error: 'missing text' });
-  if (!TG_TOKEN || !TG_CHAT_ID) return res.status(500).json({ error: 'telegram not configured' });
-  try {
-    await tgSend(text);
-    res.json({ ok: true });
-  } catch (err) {
-    res.status(502).json({ error: String(err) });
-  }
+// --- Telegram: Rückfragen, Freigaben und freie Fragen (siehe telegram.js) ---
+require('./telegram')(app, {
+  checkToken,
+  askBrain,
+  brainReady: () => GROQ_KEYS.length > 0,
+  token: process.env.TELEGRAM_BOT_TOKEN || '',
+  chatId: process.env.TELEGRAM_CHAT_ID || '',
+  healthPings,
 });
 
-// Waehrend eine Freigabefrage wartet, geht die naechste eingehende Nachricht an SIE statt an Groq.
-// Nur eine Freigabefrage gleichzeitig (reicht fuer diesen Anwendungsfall).
-let pendingAnswer = null; // { resolve, sentAt }
-
-// Frage stellen und auf Gabriels Antwort warten (ersetzt den Bland-Anruf bei Freigabefragen).
-// Loest ueber den Telegram-Webhook auf, sobald seine naechste Nachricht ankommt.
-app.post('/telegram-ask', async (req, res) => {
-  if (!checkToken(req, res)) return;
-  const { question, timeout_seconds, buttons } = req.body || {};
-  if (!question) return res.status(400).json({ error: 'missing question' });
-  if (!TG_TOKEN || !TG_CHAT_ID) return res.status(500).json({ error: 'telegram not configured' });
-  if (pendingAnswer) return res.status(409).json({ error: 'another_ask_already_pending' });
-
-  // Sofort "reservieren", BEVOR tgSend (await) laeuft - sonst Race Condition:
-  // zwei fast gleichzeitige Anfragen koennten sonst beide den obigen Check passieren,
-  // da pendingAnswer erst nach dem await gesetzt wurde. Der zweite wuerde dann die
-  // Antwort-Zuordnung des ersten ueberschreiben.
-  pendingAnswer = { locked: true };
-
-  const timeoutMs = Math.min(Number(timeout_seconds) || 300, 600) * 1000; // max 10 Min
-  try {
-    const sentMsg = await tgSend(question, buttons);
-    const sentAt = Math.floor(Date.now() / 1000);
-
-    const answer = await new Promise((resolve) => {
-      pendingAnswer = { resolve, sentAt, messageId: sentMsg?.message_id };
-      setTimeout(() => {
-        if (pendingAnswer?.resolve === resolve) {
-          pendingAnswer = null;
-          resolve(null);
-        }
-      }, timeoutMs);
-    });
-
-    if (answer === null) return res.status(504).json({ error: 'timeout_no_answer' });
-    res.json({ answer });
-  } catch (err) {
-    pendingAnswer = null;
-    res.status(502).json({ error: String(err) });
-  }
+// Kaputtes JSON (z. B. durch Shell-Quoting) verständlich melden statt mit einer HTML-Seite.
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  console.error('bad request', req.method, req.path, err.type || err.message);
+  res.status(err.status || 500).json({ error: err.type || 'server_error' });
 });
 
-// Telegram schickt hierher jede eingehende Nachricht (per setWebhook registriert).
-app.post('/telegram-webhook', async (req, res) => {
-  if (!checkToken(req, res)) return;
-  res.json({ ok: true }); // Telegram sofort bestaetigen, Rest laeuft im Hintergrund
-
-  try {
-    // Button-Klick (inline_keyboard) auf eine Freigabefrage mit Buttons.
-    const cq = req.body?.callback_query;
-    if (cq) {
-      if (String(cq.message?.chat?.id) !== String(TG_CHAT_ID)) return;
-      await tgAnswerCallback(cq.id, 'Danke!');
-      if (pendingAnswer) {
-        const { resolve, messageId } = pendingAnswer;
-        pendingAnswer = null;
-        if (messageId) await tgEditMessageText(messageId, `${cq.message.text}\n\n✅ ${cq.data}`);
-        resolve(cq.data);
-      }
-      return;
-    }
-
-    const msg = req.body?.message;
-    if (!msg || String(msg.chat?.id) !== String(TG_CHAT_ID) || !msg.text) return;
-
-    // Wartet gerade eine Freigabefrage auf Antwort? Dann gehoert diese Nachricht ihr.
-    if (pendingAnswer && msg.date >= pendingAnswer.sentAt) {
-      const { resolve } = pendingAnswer;
-      pendingAnswer = null;
-      resolve(msg.text);
-      return;
-    }
-
-    // Sonst: freie Frage -> Groq fragen und Antwort zurueckschicken.
-    if (!GROQ_KEYS.length) {
-      await tgSend('Groq ist nicht konfiguriert (GROQ_API_KEYS fehlt).');
-      return;
-    }
-    const answer = await askBrain(msg.text, { forVoice: false });
-    await tgSend(answer);
-  } catch (err) {
-    console.error('telegram-webhook error', err);
-    try {
-      await tgSend('Fehler beim Beantworten: ' + String(err));
-    } catch {}
-  }
-});
-
-app.listen(PORT, () => console.log(`bland-relay listening on ${PORT}`));
+const server = app.listen(PORT, () => console.log(`bland-relay listening on ${PORT}`));
+// Länger offen halten als Renders Proxy, sonst entstehen vereinzelte 502-Fehler.
+server.keepAliveTimeout = 120 * 1000;
+server.headersTimeout = 125 * 1000;
