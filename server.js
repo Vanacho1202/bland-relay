@@ -123,9 +123,98 @@ app.post('/start-call', async (req, res) => {
   }
 });
 
+// Free, keyless tools the model can call for live/real-time info.
+const TOOL_DEFS = [
+  {
+    type: 'function',
+    function: {
+      name: 'get_weather',
+      description: 'Aktuelles Wetter fuer einen Ort abrufen (Temperatur, Windgeschwindigkeit, Bedingungen).',
+      parameters: {
+        type: 'object',
+        properties: { location: { type: 'string', description: 'Ortsname, z.B. "Marburg"' } },
+        required: ['location'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'web_search',
+      description: 'Kurze Web-Suche fuer aktuelle/allgemeine Infos, die das Modell nicht sicher weiss.',
+      parameters: {
+        type: 'object',
+        properties: { query: { type: 'string', description: 'Suchanfrage' } },
+        required: ['query'],
+      },
+    },
+  },
+];
+
+async function runTool(name, args) {
+  try {
+    if (name === 'get_weather') {
+      const geo = await fetch(
+        `https://geocoding-api.open-meteo.com/v1/search?count=1&language=de&name=${encodeURIComponent(args.location)}`
+      ).then((r) => r.json());
+      const loc = geo.results?.[0];
+      if (!loc) return { error: `Ort "${args.location}" nicht gefunden` };
+      const wx = await fetch(
+        `https://api.open-meteo.com/v1/forecast?latitude=${loc.latitude}&longitude=${loc.longitude}&current=temperature_2m,wind_speed_10m,weather_code`
+      ).then((r) => r.json());
+      return { location: loc.name, ...wx.current };
+    }
+    if (name === 'web_search') {
+      const r = await fetch(
+        `https://api.duckduckgo.com/?q=${encodeURIComponent(args.query)}&format=json&no_html=1&skip_disambig=1`
+      ).then((r) => r.json());
+      const text = r.AbstractText || r.Answer || r.Definition ||
+        (r.RelatedTopics || []).map((t) => t.Text).filter(Boolean).slice(0, 3).join(' | ');
+      return { result: text || 'Keine klare Antwort gefunden.' };
+    }
+  } catch (err) {
+    return { error: String(err) };
+  }
+  return { error: 'unknown tool' };
+}
+
+// Low-level Groq call that rotates through all configured keys on 429/failure.
+async function callGroq(messages, { tools } = {}) {
+  let lastErr = null;
+  for (let i = 0; i < GROQ_KEYS.length; i++) {
+    const key = GROQ_KEYS[(groqKeyIndex + i) % GROQ_KEYS.length];
+    try {
+      const groqRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: 'openai/gpt-oss-20b', // small+fast Groq model, good for live phone latency
+          messages,
+          ...(tools ? { tools, tool_choice: 'auto' } : {}),
+          max_tokens: 250,
+          temperature: 0.4,
+        }),
+      });
+      if (groqRes.status === 429) {
+        lastErr = { status: 429, detail: await groqRes.text() };
+        continue;
+      }
+      const body = await groqRes.json();
+      if (!groqRes.ok) {
+        lastErr = { status: groqRes.status, detail: body };
+        continue;
+      }
+      groqKeyIndex = (groqKeyIndex + i + 1) % GROQ_KEYS.length; // start next call on a fresh key
+      return body;
+    } catch (err) {
+      lastErr = { status: 500, detail: String(err) };
+    }
+  }
+  throw lastErr || { status: 500, detail: 'no groq keys configured' };
+}
+
 // Called mid-call by a Bland custom tool whenever Gabriel asks something.
-// Tries each configured Groq key in turn so one key's free-tier rate limit
-// doesn't stall the conversation; answers are kept short for natural speech.
+// Lets the model call free tools (weather, web search) when it needs live info.
 app.post('/ask-ai', async (req, res) => {
   if (!checkToken(req, res)) return;
   const { question } = req.body || {};
@@ -135,49 +224,35 @@ app.post('/ask-ai', async (req, res) => {
   const systemPrompt =
     'Du bist Claude, Gabriels Programmier-Assistent, und wirst gerade während eines Telefonats ' +
     'zugeschaltet. Antworte auf Deutsch, kurz (max. 2-3 Sätze), klar und natürlich zum Vorlesen am ' +
-    'Telefon geeignet - keine Code-Blöcke, keine Listen, keine Markdown-Formatierung.';
+    'Telefon geeignet - keine Code-Blöcke, keine Listen, keine Markdown-Formatierung. Nutze get_weather ' +
+    'oder web_search, wenn du aktuelle/live Infos brauchst, die du nicht sicher weisst.';
 
-  let lastErr = null;
-  for (let i = 0; i < GROQ_KEYS.length; i++) {
-    const key = GROQ_KEYS[(groqKeyIndex + i) % GROQ_KEYS.length];
-    try {
-      const groqRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${key}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          model: 'openai/gpt-oss-20b', // small+fast Groq model, good for live phone latency
-          messages: [
-            { role: 'system', content: systemPrompt },
-            { role: 'user', content: question },
-          ],
-          max_tokens: 200,
-          temperature: 0.4,
-        }),
-      });
-      if (groqRes.status === 429) {
-        lastErr = { status: 429, detail: await groqRes.text() };
-        continue; // try next key
+  const messages = [
+    { role: 'system', content: systemPrompt },
+    { role: 'user', content: question },
+  ];
+
+  try {
+    let reply = await callGroq(messages, { tools: TOOL_DEFS });
+    let msg = reply.choices?.[0]?.message;
+
+    if (msg?.tool_calls?.length) {
+      messages.push(msg);
+      for (const call of msg.tool_calls) {
+        const args = JSON.parse(call.function.arguments || '{}');
+        const result = await runTool(call.function.name, args);
+        messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result) });
       }
-      const body = await groqRes.json();
-      if (!groqRes.ok) {
-        lastErr = { status: groqRes.status, detail: body };
-        continue;
-      }
-      const answer = body.choices?.[0]?.message?.content?.trim();
-      if (!answer) {
-        lastErr = { status: 502, detail: 'empty answer from groq' };
-        continue;
-      }
-      groqKeyIndex = (groqKeyIndex + i + 1) % GROQ_KEYS.length; // start next call on a fresh key
-      return res.json({ answer });
-    } catch (err) {
-      lastErr = { status: 500, detail: String(err) };
+      reply = await callGroq(messages); // final answer, no tools needed this round
+      msg = reply.choices?.[0]?.message;
     }
+
+    const answer = msg?.content?.trim();
+    if (!answer) return res.status(502).json({ error: 'empty_answer' });
+    res.json({ answer });
+  } catch (err) {
+    res.status(502).json({ error: 'ask_ai_failed', detail: err });
   }
-  res.status(502).json({ error: 'all_groq_keys_failed', detail: lastErr });
 });
 
 app.get('/answer/:requestId', (req, res) => {
