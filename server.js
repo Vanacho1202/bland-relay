@@ -329,14 +329,37 @@ const TG_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
 const TG_CHAT_ID = process.env.TELEGRAM_CHAT_ID || '';
 const TG_API = `https://api.telegram.org/bot${TG_TOKEN}`;
 
-async function tgSend(text) {
+async function tgSend(text, buttons) {
+  const body = { chat_id: TG_CHAT_ID, text };
+  if (Array.isArray(buttons) && buttons.length) {
+    // Jeder Button in eigener Zeile als callback_data (max 64 Byte, darum gekuerzt).
+    body.reply_markup = {
+      inline_keyboard: buttons.map((b) => [{ text: b, callback_data: String(b).slice(0, 60) }]),
+    };
+  }
   const r = await fetch(`${TG_API}/sendMessage`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ chat_id: TG_CHAT_ID, text }),
+    body: JSON.stringify(body),
   }).then((res) => res.json());
   if (!r.ok) throw new Error(`telegram sendMessage failed: ${JSON.stringify(r)}`);
   return r.result;
+}
+
+async function tgAnswerCallback(callbackQueryId, text) {
+  await fetch(`${TG_API}/answerCallbackQuery`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ callback_query_id: callbackQueryId, text }),
+  }).catch(() => {});
+}
+
+async function tgEditMessageText(messageId, text) {
+  await fetch(`${TG_API}/editMessageText`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ chat_id: TG_CHAT_ID, message_id: messageId, text }),
+  }).catch(() => {});
 }
 
 // Reine Benachrichtigung (fire-and-forget), z.B. "Aufgabe fertig".
@@ -361,18 +384,18 @@ let pendingAnswer = null; // { resolve, sentAt }
 // Loest ueber den Telegram-Webhook auf, sobald seine naechste Nachricht ankommt.
 app.post('/telegram-ask', async (req, res) => {
   if (!checkToken(req, res)) return;
-  const { question, timeout_seconds } = req.body || {};
+  const { question, timeout_seconds, buttons } = req.body || {};
   if (!question) return res.status(400).json({ error: 'missing question' });
   if (!TG_TOKEN || !TG_CHAT_ID) return res.status(500).json({ error: 'telegram not configured' });
   if (pendingAnswer) return res.status(409).json({ error: 'another_ask_already_pending' });
 
   const timeoutMs = Math.min(Number(timeout_seconds) || 300, 600) * 1000; // max 10 Min
   try {
-    await tgSend(question);
+    const sentMsg = await tgSend(question, buttons);
     const sentAt = Math.floor(Date.now() / 1000);
 
     const answer = await new Promise((resolve) => {
-      pendingAnswer = { resolve, sentAt };
+      pendingAnswer = { resolve, sentAt, messageId: sentMsg?.message_id };
       setTimeout(() => {
         if (pendingAnswer?.resolve === resolve) {
           pendingAnswer = null;
@@ -395,6 +418,20 @@ app.post('/telegram-webhook', async (req, res) => {
   res.json({ ok: true }); // Telegram sofort bestaetigen, Rest laeuft im Hintergrund
 
   try {
+    // Button-Klick (inline_keyboard) auf eine Freigabefrage mit Buttons.
+    const cq = req.body?.callback_query;
+    if (cq) {
+      if (String(cq.message?.chat?.id) !== String(TG_CHAT_ID)) return;
+      await tgAnswerCallback(cq.id, 'Danke!');
+      if (pendingAnswer) {
+        const { resolve, messageId } = pendingAnswer;
+        pendingAnswer = null;
+        if (messageId) await tgEditMessageText(messageId, `${cq.message.text}\n\n✅ ${cq.data}`);
+        resolve(cq.data);
+      }
+      return;
+    }
+
     const msg = req.body?.message;
     if (!msg || String(msg.chat?.id) !== String(TG_CHAT_ID) || !msg.text) return;
 
