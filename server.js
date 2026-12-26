@@ -337,13 +337,23 @@ async function tgSend(text, buttons) {
       inline_keyboard: buttons.map((b) => [{ text: b, callback_data: String(b).slice(0, 60) }]),
     };
   }
-  const r = await fetch(`${TG_API}/sendMessage`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  }).then((res) => res.json());
-  if (!r.ok) throw new Error(`telegram sendMessage failed: ${JSON.stringify(r)}`);
-  return r.result;
+  // Gelegentliche transiente Netzwerkfehler (TypeError: fetch failed) abfangen: bis zu 2x retryen.
+  let lastErr;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const r = await fetch(`${TG_API}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      }).then((res) => res.json());
+      if (!r.ok) throw new Error(`telegram sendMessage failed: ${JSON.stringify(r)}`);
+      return r.result;
+    } catch (e) {
+      lastErr = e;
+      if (attempt < 2) await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+    }
+  }
+  throw lastErr;
 }
 
 async function tgAnswerCallback(callbackQueryId, text) {
